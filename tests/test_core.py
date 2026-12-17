@@ -42,13 +42,63 @@ def teste_whatsapp():
     print("OK  whatsapp: normalização de evento e anti-loop")
 
 
+class ConexaoFalsa:
+    """Banco em memória para testar consentimento e direitos do titular."""
+
+    def __init__(self):
+        self.consentimentos = set()
+        self.eventos = []
+
+    def execute(self, sql, params=()):
+        s = sql.upper()
+        cur = type("Cur", (), {"rowcount": 0})()
+        if "INSERT INTO CONSENTIMENTOS" in s:
+            self.consentimentos.add(params[1])
+        elif "SELECT 1 FROM CONSENTIMENTOS" in s:
+            cur.fetchall = lambda: [(1,)] if params[1] in self.consentimentos else []
+        elif "DELETE FROM CONSENTIMENTOS" in s:
+            self.consentimentos.discard(params[1])
+        elif "INSERT INTO EVENTOS" in s:
+            self.eventos.append(params)
+        elif "DELETE FROM EVENTOS" in s:
+            antes = len(self.eventos)
+            self.eventos = [e for e in self.eventos if e[2] != params[1]]
+            cur.rowcount = antes - len(self.eventos)
+        elif "FROM EVENTOS" in s:
+            rows = [(e[1], e[3], e[4]) for e in self.eventos if e[2] == params[1]]
+            cur.fetchall = lambda: rows
+        else:
+            cur.fetchall = lambda: []
+        return cur
+
+
 def teste_auditoria():
     r = auditoria.registrar(app="teste", numero="5511999", acao="explicado",
                             meta={"tipo_decisao": "indeferimento"})
     assert r["numero_hash"] and r["numero_hash"] != "5511999"
     r2 = auditoria.registrar(app="teste", acao="coleta")  # evento sem usuário
     assert r2["numero_hash"] is None
-    print("OK  auditoria: hash LGPD e evento sem usuário")
+    # HMAC: mesma chave, mesmo hash; chave diferente, hash diferente
+    h1 = auditoria.hash_numero("5511999", chave="a")
+    assert h1 == auditoria.hash_numero("5511999", chave="a")
+    assert h1 != auditoria.hash_numero("5511999", chave="b")
+    print("OK  auditoria: hash HMAC determinístico e dependente da chave")
+
+
+def teste_consentimento_e_direitos():
+    cx = ConexaoFalsa()
+    # fail-closed simulado: sem consentimento, não processa
+    assert auditoria.tem_consentimento("app", "5511", conexao=cx) is False
+    assert auditoria.consentir("app", "5511", conexao=cx) is True
+    assert auditoria.tem_consentimento("app", "5511", conexao=cx) is True
+    auditoria.registrar(app="app", numero="5511", acao="explicado", conexao=cx)
+    dados = auditoria.consultar_titular("app", "5511", conexao=cx)
+    assert len(dados) == 1 and dados[0]["acao"] == "explicado"
+    n = auditoria.apagar_titular("app", "5511", conexao=cx)
+    assert n == 1
+    assert auditoria.consultar_titular("app", "5511", conexao=cx) == []
+    assert auditoria.tem_consentimento("app", "5511", conexao=cx) is False
+    print("OK  auditoria: consentimento, MEUS DADOS e APAGAR (art. 18)")
 
 
 def teste_documentos():
@@ -68,5 +118,6 @@ if __name__ == "__main__":
     teste_llm()
     teste_whatsapp()
     teste_auditoria()
+    teste_consentimento_e_direitos()
     teste_documentos()
     print("\nTodos os testes do core passaram.")
